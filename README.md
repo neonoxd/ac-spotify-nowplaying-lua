@@ -13,6 +13,7 @@ https://github.com/user-attachments/assets/fad691bc-b005-4a79-ae81-aca7c9de8487
 - **Track Display**: Shows current track information with album art
 - **Show Spotify Link**: Enable in settings to show copyable track URL to share
 - **Track Controls**: Change tracks, volume, seek, like/unlike songs
+- **Playlist Starter**: Separate window listing your playlists and their tracks - start a playlist from the top, or from any song in it, with an optional shuffle toggle. Liked Songs is pinned at the top, and right clicking play/pause in the main widget opens the window
 - **Easy authentication**: Using refresh token you'll only have to authenticate once and it will automatically be refreshed
 
 ## Setup
@@ -44,6 +45,8 @@ https://github.com/user-attachments/assets/fad691bc-b005-4a79-ae81-aca7c9de8487
 - **Auth fails**: Check your Client ID and Client Secret in `settings.ini`
 - **Invalid Auth Code**: If you are doing manual authentication you need to enter the auth code quickly otherwise it expires
 - **No track info**: Make sure Spotify is playing and the API credentials are correct
+- **Playlist Starter says playlist access is missing**: Playlist reading was added in 1.2.0, tokens issued before that don't have the permission. Open the app settings, click "Clear Authentication" and authorize again
+- **Playlist won't start**: Starting playback needs Spotify Premium and a device Spotify knows about - open Spotify on your phone or PC once, then try again
 
 ## Support
 You can report issues over on overtake.gg https://www.overtake.gg/downloads/spotify-now-playing-lua-app.82575/

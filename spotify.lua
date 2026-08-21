@@ -12,8 +12,18 @@ local SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token'
 local SPOTIFY_API_URL = 'https://api.spotify.com/v1'
 local AUTH_SERVER = 'http://127.0.0.1:9876'
 local REDIRECT_URI = AUTH_SERVER..'/callback'
-local SCOPE = 'user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify'
+local SCOPE = 'user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative'
 local MAX_RETRIES = 5
+local PLAYLIST_PAGE_SIZE = 50
+local PLAYLIST_TRACK_PAGE_SIZE = 100
+local LIKED_SONGS_PAGE_SIZE = 50
+-- Spotify refuses an offset on the collection context, so starting from a given
+-- saved track means sending an explicit run of track URIs instead
+local LIKED_SONGS_PLAY_BATCH = 50
+
+-- Liked Songs is the user's library, not a playlist, so it gets a virtual entry
+Spotify.LIKED_SONGS_ID = '__liked_songs__'
+Spotify.userId = ''
 
 Spotify.retries = 0
 Spotify.overrideAuthPort = 9876 -- Default port for auth server, can be overridden in INI
@@ -71,6 +81,30 @@ Spotify.playbackState = {
   queue = {},
   type = 'track', -- or 'episode'
   dominantColor = rgbm(1, 1, 1, 1),
+}
+
+-- User's playlists (Playlist Starter window)
+Spotify.playlists = {
+  items = {},
+  loading = false,
+  loaded = false,
+  error = '',
+  total = 0,
+  fetched = 0,
+  hasMore = false,
+  retriedAuth = false,
+}
+
+-- Tracks of the currently opened playlist
+Spotify.playlistTracks = {
+  playlistId = '',
+  items = {},
+  loading = false,
+  error = '',
+  total = 0,
+  fetched = 0,
+  hasMore = false,
+  retriedAuth = false,
 }
 
 -- Load config from INI file to ac.storage
@@ -308,8 +342,6 @@ function Spotify.refreshAccessToken(callback)
   
   Spotify._RefreshToken(
     function(err, response)
-      if callback then callback(err, response) end
-
       -- Handle failed request
       if err then
         Spotify.playbackState.error = 'Token refresh failed: '..tostring(err)
@@ -868,6 +900,528 @@ function Spotify.Seek(positionMs)
   end)
 end
 
+--[[
+  Playlists
+]]
+
+-- Turn an unexpected API response into something worth showing in the UI
+local function describeApiError(response, what)
+  local status = response and response.status or 0
+  if status == 403 then
+    return 'No permission to read '..what..'. Re-authenticate in the settings tab to grant playlist access.'
+  elseif status == 429 then
+    return 'Rate limited by Spotify, try again in a moment.'
+  elseif status == 404 then
+    return what:sub(1, 1):upper()..what:sub(2)..' not found.'
+  end
+  return 'Failed to load '..what..' (HTTP '..tostring(status)..')'
+end
+
+-- Pick the smallest available cover (thumbnails don't need the 640px one)
+local function smallestImageUrl(images)
+  if not images or #images == 0 then return '' end
+  return images[#images].url or ''
+end
+
+-- Parse one entry of /me/playlists
+local function parsePlaylist(item)
+  if not item or type(item) ~= 'table' or not item.id then return nil end
+  local ownerId = (item.owner and item.owner.id) or ''
+  return {
+    id = item.id,
+    uri = item.uri or ('spotify:playlist:'..item.id),
+    name = item.name or 'Untitled playlist',
+    ownerId = ownerId,
+    ownerName = (item.owner and item.owner.display_name) or '',
+    -- Discover Weekly, Release Radar, daylist and friends are owned by 'spotify'
+    isSpotifyOwned = ownerId == 'spotify',
+    trackCount = (item.tracks and item.tracks.total) or 0,
+    coverUrl = smallestImageUrl(item.images),
+  }
+end
+
+-- Stand-in row for the user's saved tracks, which have no playlist of their own
+local function likedSongsEntry()
+  return {
+    id = Spotify.LIKED_SONGS_ID,
+    uri = '',
+    name = 'Liked Songs',
+    ownerId = '',
+    ownerName = '',
+    isSpotifyOwned = false,
+    isLikedSongs = true,
+    trackCount = 0,
+    coverUrl = 'controls/like.png',
+  }
+end
+
+-- Liked Songs first, then Spotify's own playlists, then the user's own.
+-- Everything keeps its API order within its group.
+local function sortPlaylists(list)
+  local ordered, pinned, rest = {}, {}, {}
+  for _, playlist in ipairs(list.items) do
+    if playlist.isLikedSongs then
+      table.insert(ordered, playlist)
+    elseif playlist.isSpotifyOwned then
+      table.insert(pinned, playlist)
+    else
+      table.insert(rest, playlist)
+    end
+  end
+  for _, playlist in ipairs(pinned) do
+    table.insert(ordered, playlist)
+  end
+  for _, playlist in ipairs(rest) do
+    table.insert(ordered, playlist)
+  end
+  list.items = ordered
+end
+
+local function findPlaylist(playlistId)
+  for _, playlist in ipairs(Spotify.playlists.items) do
+    if playlist.id == playlistId then return playlist end
+  end
+  return nil
+end
+
+-- Parse one entry of /playlists/{id}/tracks. `position` is the index within the
+-- whole playlist, which is what /me/player/play expects as its offset.
+local function parsePlaylistTrack(entry, position)
+  local track = entry and entry.track
+  if not track or type(track) ~= 'table' then return nil end
+
+  local artistName = 'Unknown Artist'
+  if track.artists and #track.artists > 0 then
+    local names = {}
+    for _, artist in ipairs(track.artists) do
+      table.insert(names, artist.name)
+    end
+    artistName = table.concat(names, ', ')
+  end
+
+  return {
+    position = position,
+    trackId = track.id or '',
+    uri = track.uri or '',
+    trackName = track.name or 'Unknown Track',
+    artistName = artistName,
+    albumName = (track.album and track.album.name) or '',
+    albumArtUrl = smallestImageUrl(track.album and track.album.images),
+    duration = track.duration_ms or 0,
+    isLocal = entry.is_local == true,
+    -- Absent unless the request carried a market, so treat "unknown" as playable
+    isPlayable = track.is_playable ~= false,
+  }
+end
+
+-- Get the user's playlists. Pass `append` to load the next page onto the current list.
+function Spotify.GetPlaylists(append)
+  local list = Spotify.playlists
+  if list.loading then return end
+
+  -- Paging offset counts rows Spotify returned, not rows that survived parsing
+  local offset = append and list.fetched or 0
+  list.loading = true
+  list.error = ''
+
+  Spotify.ensureValidToken(function(has_error, ensure_token_err)
+    if has_error then
+      list.loading = false
+      list.error = tostring(ensure_token_err)
+      return
+    end
+
+    Spotify._GetPlaylists(PLAYLIST_PAGE_SIZE, offset, function(err, response)
+      list.loading = false
+
+      if err then
+        list.error = 'Failed to fetch playlists: '..tostring(err)
+        ac.error('Spotify: Playlists error: '..tostring(err))
+        return
+      end
+
+      -- Refresh the token and retry, but only once, so a token Spotify keeps
+      -- rejecting can't spin us in a loop
+      if response.status == 401 and not list.retriedAuth then
+        list.retriedAuth = true
+        Spotify.refreshAccessToken(function(refresh_err)
+          if not refresh_err then Spotify.GetPlaylists(append) end
+        end)
+        return
+      end
+
+      if response.status ~= 200 then
+        list.error = describeApiError(response, 'playlists')
+        ac.log('Spotify: Playlists request failed: '..tostring(response.status)..' '..tostring(response.body))
+        return
+      end
+
+      local json = JSON.parse(response['body'])
+      if not json or not json.items then
+        list.error = 'Could not read playlist response'
+        return
+      end
+
+      if not append then
+        list.items = { likedSongsEntry() }
+      end
+
+      for _, item in ipairs(json.items) do
+        local playlist = parsePlaylist(item)
+        if playlist then table.insert(list.items, playlist) end
+      end
+
+      sortPlaylists(list)
+
+      list.fetched = offset + #json.items
+      list.total = json.total or list.fetched
+      list.hasMore = list.fetched < list.total
+      list.retriedAuth = false
+      list.loaded = true
+    end)
+  end)
+end
+
+-- Set to false if Spotify ever rejects `market=from_token`, so we stop sending it
+local playlistMarketSupported = true
+
+-- Get the tracks of a playlist. Pass `append` to load the next page onto the current list.
+function Spotify.GetPlaylistTracks(playlistId, append)
+  if not playlistId or playlistId == '' then return end
+
+  local list = Spotify.playlistTracks
+  if list.loading and list.playlistId == playlistId then return end
+
+  local offset = 0
+  if append and list.playlistId == playlistId then
+    offset = list.fetched
+  else
+    list.items = {}
+    list.fetched = 0
+    list.total = 0
+    list.hasMore = false
+  end
+
+  list.playlistId = playlistId
+  list.loading = true
+  list.error = ''
+
+  Spotify.ensureValidToken(function(has_error, ensure_token_err)
+    if has_error then
+      list.loading = false
+      list.error = tostring(ensure_token_err)
+      return
+    end
+
+    local isLiked = playlistId == Spotify.LIKED_SONGS_ID
+    local pageSize = isLiked and LIKED_SONGS_PAGE_SIZE or PLAYLIST_TRACK_PAGE_SIZE
+    local useMarket = playlistMarketSupported
+
+    local function fetch(handler)
+      if isLiked then
+        Spotify._GetLikedTracks(pageSize, offset, useMarket, handler)
+      else
+        Spotify._GetPlaylistTracks(playlistId, pageSize, offset, useMarket, handler)
+      end
+    end
+
+    fetch(function(err, response)
+      -- A different playlist was opened while this request was in flight
+      if list.playlistId ~= playlistId then return end
+      list.loading = false
+
+      if err then
+        list.error = 'Failed to fetch tracks: '..tostring(err)
+        ac.error('Spotify: Playlist tracks error: '..tostring(err))
+        return
+      end
+
+      if response.status == 401 and not list.retriedAuth then
+        list.retriedAuth = true
+        Spotify.refreshAccessToken(function(refresh_err)
+          if not refresh_err then Spotify.GetPlaylistTracks(playlistId, append) end
+        end)
+        return
+      end
+
+      -- Market param refused: drop it and try again, availability info is optional
+      if response.status == 400 and useMarket then
+        ac.log('Spotify: market=from_token rejected, retrying without availability info')
+        playlistMarketSupported = false
+        Spotify.GetPlaylistTracks(playlistId, append)
+        return
+      end
+
+      if response.status ~= 200 then
+        local playlist = findPlaylist(playlistId)
+        if response.status == 404 and playlist and playlist.isSpotifyOwned then
+          list.error = 'Spotify only lets developer apps approved before November 2024 read its own playlists.'
+        else
+          list.error = describeApiError(response, 'tracks')
+        end
+        ac.log('Spotify: Playlist tracks request failed: '..tostring(response.status)..' '..tostring(response.body))
+        return
+      end
+
+      local json = JSON.parse(response['body'])
+      if not json or not json.items then
+        list.error = 'Could not read track response'
+        return
+      end
+
+      for i, entry in ipairs(json.items) do
+        local track = parsePlaylistTrack(entry, offset + i - 1)
+        if track then table.insert(list.items, track) end
+      end
+
+      list.fetched = offset + #json.items
+      list.total = json.total or list.fetched
+      list.hasMore = list.fetched < list.total
+      list.retriedAuth = false
+
+      -- The virtual row has no track count of its own until the library is read
+      local entry = findPlaylist(playlistId)
+      if entry and entry.isLikedSongs then
+        entry.trackCount = list.total
+      end
+    end)
+  end)
+end
+
+-- Get the current user's profile, cached: only needed for the collection URI
+function Spotify.GetCurrentUser(callback)
+  if Spotify.userId ~= '' then
+    if callback then callback(false, Spotify.userId) end
+    return
+  end
+
+  Spotify.ensureValidToken(function(has_error, ensure_token_err)
+    if has_error then
+      if callback then callback(true, tostring(ensure_token_err)) end
+      return
+    end
+
+    Spotify._GetCurrentUser(function(err, response)
+      if err then
+        if callback then callback(true, tostring(err)) end
+        return
+      end
+
+      if response.status ~= 200 then
+        ac.log('Spotify: Profile request failed: '..tostring(response.status)..' '..tostring(response.body))
+        if callback then callback(true, 'Could not read your Spotify profile') end
+        return
+      end
+
+      local json = JSON.parse(response['body'])
+      Spotify.userId = (json and json.id) or ''
+      if Spotify.userId == '' then
+        if callback then callback(true, 'Spotify profile had no user id') end
+        return
+      end
+
+      if callback then callback(false, Spotify.userId) end
+    end)
+  end)
+end
+
+--[[
+  Context playback
+]]
+
+-- Body for /me/player/play. Context URIs are Spotify-generated, no escaping needed.
+-- `startAt` is either a track URI or a 0-based index. Prefer the URI: Spotify counts
+-- `offset.position` within the *playable* context, which leaves out tracks that are
+-- unavailable, so it drifts out of sync with the row numbers of the playlist itself.
+local function buildPlayBody(contextUri, startAt)
+  if type(startAt) == 'string' and startAt ~= '' then
+    return '{"context_uri":"'..contextUri..'","offset":{"uri":"'..startAt..'"},"position_ms":0}'
+  end
+  if type(startAt) == 'number' and startAt > 0 then
+    return '{"context_uri":"'..contextUri..'","offset":{"position":'..math.floor(startAt)..'},"position_ms":0}'
+  end
+  return '{"context_uri":"'..contextUri..'","position_ms":0}'
+end
+
+local function handlePlayResponse(err, response, callback)
+  if err then
+    if callback then callback(true, tostring(err)) end
+    return
+  end
+
+  local status = response.status
+  if status == 200 or status == 202 or status == 204 then
+    Spotify.playbackState.isPlaying = true
+    Spotify.retries = 0
+    if callback then callback(false, 'Playback started') end
+    return
+  end
+
+  ac.log('Spotify: Play request failed: '..tostring(status)..' '..tostring(response.body))
+
+  if status == 403 then
+    if callback then callback(true, 'Playback control requires Spotify Premium') end
+  elseif status == 404 then
+    if callback then callback(true, 'No active Spotify device found') end
+  else
+    if callback then callback(true, 'Playback failed (HTTP '..tostring(status)..')') end
+  end
+end
+
+-- Explicit list of tracks to play, used where a context offset isn't allowed
+local function buildUrisBody(uris)
+  local quoted = {}
+  for _, uri in ipairs(uris) do
+    table.insert(quoted, '"'..uri..'"')
+  end
+  return '{"uris":['..table.concat(quoted, ',')..'],"position_ms":0}'
+end
+
+-- Send a /me/player/play body. If nothing is currently active, finds the best
+-- available device and retries once there.
+local function startPlayback(body, callback)
+  Spotify.ensureValidToken(function(has_error, ensure_token_err)
+    if has_error then
+      if callback then callback(true, tostring(ensure_token_err)) end
+      return
+    end
+
+    Spotify._PlayContext(body, nil, function(err, response)
+      if err then
+        if callback then callback(true, tostring(err)) end
+        return
+      end
+
+      -- 404 here means "no active device", so find one and try again
+      if response.status == 404 then
+        Spotify._GetDevices(function(devErr, devResponse)
+          if devErr or devResponse.status ~= 200 then
+            if callback then callback(true, 'No active Spotify device found') end
+            return
+          end
+
+          local json = JSON.parse(devResponse['body'])
+          local devices = (json and json.devices) or {}
+          local target = nil
+          for _, device in ipairs(devices) do
+            if device.is_active then
+              target = device
+              break
+            elseif not target and not device.is_restricted then
+              target = device
+            end
+          end
+
+          if not target then
+            if callback then callback(true, 'No Spotify device available. Open Spotify on your phone or PC first.') end
+            return
+          end
+
+          Spotify._PlayContext(body, target.id, function(retryErr, retryResponse)
+            handlePlayResponse(retryErr, retryResponse, callback)
+          end)
+        end)
+        return
+      end
+
+      handlePlayResponse(nil, response, callback)
+    end)
+  end)
+end
+
+-- Start playing a context (playlist/album), optionally from a given track,
+-- addressed either by track URI (preferred) or by 0-based index
+function Spotify.PlayContext(contextUri, startAt, callback)
+  if not contextUri or contextUri == '' then
+    if callback then callback(true, 'No context URI') end
+    return
+  end
+  startPlayback(buildPlayBody(contextUri, startAt), callback)
+end
+
+-- Start playing a playlist, optionally from a given track (URI or 0-based index)
+function Spotify.PlayPlaylist(playlistId, startAt, callback)
+  if not playlistId or playlistId == '' then return end
+
+  if playlistId == Spotify.LIKED_SONGS_ID then
+    Spotify.PlayLikedSongs(startAt, callback)
+    return
+  end
+
+  Spotify.PlayContext('spotify:playlist:'..playlistId, startAt, callback)
+end
+
+-- Collect up to LIKED_SONGS_PLAY_BATCH track URIs from the loaded library,
+-- beginning at `startAtUri`
+local function likedUrisFrom(startAtUri)
+  local uris = {}
+  local started = false
+  for _, track in ipairs(Spotify.playlistTracks.items) do
+    if not started and track.uri == startAtUri then
+      started = true
+    end
+    if started and track.uri ~= '' then
+      table.insert(uris, track.uri)
+      if #uris >= LIKED_SONGS_PLAY_BATCH then break end
+    end
+  end
+  return uris
+end
+
+-- Play the user's saved tracks. Spotify accepts the collection as a context but
+-- rejects an offset on it ("Can't have offset for context type: COLLECTION"), so
+-- starting from a specific song sends that run of tracks explicitly instead.
+function Spotify.PlayLikedSongs(startAtUri, callback)
+  if type(startAtUri) == 'string' and startAtUri ~= '' then
+    local uris = likedUrisFrom(startAtUri)
+    if #uris == 0 then
+      if callback then callback(true, 'That track is not loaded yet') end
+      return
+    end
+    startPlayback(buildUrisBody(uris), callback)
+    return
+  end
+
+  Spotify.GetCurrentUser(function(err, userId)
+    if err then
+      if callback then callback(true, tostring(userId)) end
+      return
+    end
+    startPlayback('{"context_uri":"spotify:user:'..userId..':collection","position_ms":0}', callback)
+  end)
+end
+
+-- How many tracks a "play from here" on Liked Songs will actually queue up
+function Spotify.LikedSongsPlayBatch()
+  return LIKED_SONGS_PLAY_BATCH
+end
+
+-- Toggle shuffle mode
+function Spotify.SetShuffle(enabled, callback)
+  Spotify.ensureValidToken(function(has_error, ensure_token_err)
+    if has_error then
+      if callback then callback(true, tostring(ensure_token_err)) end
+      return
+    end
+
+    Spotify._SetShuffle(enabled, function(err, response)
+      if err then
+        if callback then callback(true, tostring(err)) end
+        return
+      end
+
+      local status = response.status
+      if status ~= 200 and status ~= 202 and status ~= 204 then
+        ac.log('Spotify: Shuffle request failed: '..tostring(status)..' '..tostring(response.body))
+        if callback then callback(true, 'Could not set shuffle (HTTP '..tostring(status)..')') end
+        return
+      end
+
+      if callback then callback(false, enabled) end
+    end)
+  end)
+end
+
 ac.onSharedEvent("AuthServer.Status", function(data)
     if data and data.status == "listening" then
         Spotify.authServerRunning = true
@@ -1050,6 +1604,119 @@ function Spotify._AddToQueue(trackId, callback)
 
   web.request('POST',
     SPOTIFY_API_URL..'/me/player/queue?uri='.."spotify:track:"..trackId,
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me/playlists - get current user's playlists
+function Spotify._GetPlaylists(limit, offset, callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+
+  web.request('GET',
+    SPOTIFY_API_URL..'/me/playlists?limit='..limit..'&offset='..offset,
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /playlists/{id}/tracks - get tracks of a playlist
+function Spotify._GetPlaylistTracks(playlistId, limit, offset, useMarket, callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+
+  -- Only ask for the fields the UI actually renders, playlist pages get large
+  local fields = urlEncode('total,limit,offset,items(is_local,track(id,uri,name,duration_ms,is_playable,artists(name),album(name,images)))')
+
+  local url = SPOTIFY_API_URL..'/playlists/'..playlistId..'/tracks?limit='..limit..'&offset='..offset..'&fields='..fields
+  if useMarket then
+    -- Spotify only fills in `is_playable` when a market is given
+    url = url..'&market=from_token'
+  end
+
+  web.request('GET',
+    url,
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me/tracks - get the user's saved tracks (Liked Songs)
+function Spotify._GetLikedTracks(limit, offset, useMarket, callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+
+  local url = SPOTIFY_API_URL..'/me/tracks?limit='..limit..'&offset='..offset
+  if useMarket then
+    -- Spotify only fills in `is_playable` when a market is given
+    url = url..'&market=from_token'
+  end
+
+  web.request('GET',
+    url,
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me - get the current user's profile
+function Spotify._GetCurrentUser(callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+
+  web.request('GET',
+    SPOTIFY_API_URL..'/me',
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me/player/play - start playback of a context (playlist/album)
+function Spotify._PlayContext(body, deviceId, callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+  auth_headers['Content-Type'] = 'application/json'
+
+  local endpoint = SPOTIFY_API_URL..'/me/player/play'
+  if deviceId and deviceId ~= '' then
+    endpoint = endpoint..'?device_id='..deviceId
+  end
+
+  web.request('PUT',
+    endpoint,
+    auth_headers, body, function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me/player/devices - list devices available for playback
+function Spotify._GetDevices(callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+
+  web.request('GET',
+    SPOTIFY_API_URL..'/me/player/devices',
+    auth_headers, '', function(err, response)
+      if callback then callback(err, response) end
+    end
+  )
+end
+
+-- /me/player/shuffle?state={bool} - toggle shuffle mode
+function Spotify._SetShuffle(enabled, callback)
+  local auth_headers = {}
+  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
+  auth_headers['Content-Type'] = 'application/json'
+
+  web.request('PUT',
+    SPOTIFY_API_URL..'/me/player/shuffle?state='..(enabled and 'true' or 'false'),
     auth_headers, '', function(err, response)
       if callback then callback(err, response) end
     end

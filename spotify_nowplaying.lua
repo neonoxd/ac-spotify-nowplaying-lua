@@ -245,6 +245,13 @@ function script.windowMain(dt)
               spotify.play()
             end
           end
+          -- Right click on play/pause opens the Playlist Starter
+          if ui.itemHovered() then
+            if ui.mouseClicked(ui.MouseButton.Right) then
+              ac.setWindowOpen('spotify_playlists', true)
+            end
+            ui.setTooltip((state.isPlaying and 'Pause' or 'Play')..'\nRight click to open the Playlist Starter')
+          end
           ui.sameLine()
           if ui.iconButton('controls/next.png', vec2(24, 24)) then
             spotify.nextTrack()
@@ -482,6 +489,8 @@ function script.windowSettings(dt)
     if ui.button('Clear Authentication', vec2(ui.availableSpaceX(), 0)) then
       config.refreshToken = ''
       config.accessToken = ''
+      -- Cached profile belongs to the account we just signed out of
+      spotify.userId = ''
       ui.toast(ui.Icons.Info, 'Authentication cleared')
     end
     
@@ -490,6 +499,11 @@ function script.windowSettings(dt)
       spotify.retries = 0
       spotify.refreshAccessToken()
     end
+
+    -- Playlist access was added later, tokens issued before that don't carry the scope
+    ui.pushStyleColor(ui.StyleColor.Text, rgbm(0.7, 0.7, 0.7, 1))
+    ui.textWrapped('If the Playlist Starter window says playlist access is missing, clear the authentication above and authorize again to grant it.')
+    ui.popStyleColor()
   else
     ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 1, 0, 1))
     ui.text('Status: Not Authenticated')
@@ -862,4 +876,384 @@ function script.drawControls(dt)
       end)
 
   ui.endGroup()
+end
+--[[
+  Playlist Starter
+
+  Lists the user's playlists on the left, the tracks of the selected one on the right.
+  Double clicking a playlist starts it from the top, clicking a track starts the
+  playlist from that song (same as picking a song in the Spotify client).
+]]
+
+local SPOTIFY_GREEN = rgbm(0.11, 0.84, 0.38, 1)
+-- The Playlist Starter stays white regardless of the app color theme, so the
+-- lists keep their contrast against album-art derived colors
+local PLAYLIST_TEXT = rgbm(1, 1, 1, 1)
+local PLAYLIST_TEXT_DIM = rgbm(0.7, 0.7, 0.7, 1)
+local PLAYLIST_TEXT_FAINT = rgbm(0.6, 0.6, 0.6, 1)
+local PLAYLIST_ROW_HEIGHT = 44
+local TRACK_ROW_HEIGHT = 36
+
+local PLAYLIST_GROUPS = { 'YOUR LIBRARY', 'MADE FOR YOU', 'YOUR PLAYLISTS' }
+
+local playlistSearch = ''
+local selectedPlaylist = nil
+local playlistShuffle = false
+local playlistStatus = ''
+local playlistStatusError = false
+local playlistStatusTimer = 0
+
+local function setPlaylistStatus(message, isError)
+  playlistStatus = message
+  playlistStatusError = isError
+  playlistStatusTimer = 0
+end
+
+local function formatDuration(ms)
+  local seconds = math.floor((ms or 0) / 1000)
+  return string.format('%d:%02d', math.floor(seconds / 60), seconds % 60)
+end
+
+-- Start a playlist, honouring the shuffle toggle. `startAt` is the URI of the track
+-- to start from (see Spotify.PlayContext), or nil to start from the top.
+local function startPlaylist(playlist, startAt, label)
+  if not playlist then return end
+
+  -- Shuffle has to be set before playback starts, otherwise the first track is fixed.
+  -- With no active device that request fails, so re-apply it once playback is running.
+  spotify.SetShuffle(playlistShuffle, function(shuffleErr)
+    spotify.PlayPlaylist(playlist.id, startAt, function(err, msg)
+      if err then
+        setPlaylistStatus(tostring(msg), true)
+        ui.toast(ui.Icons.Warning, tostring(msg))
+        return
+      end
+
+      if shuffleErr then
+        spotify.SetShuffle(playlistShuffle)
+      end
+
+      if playlist.isLikedSongs and type(startAt) == 'string' and startAt ~= '' then
+        setPlaylistStatus('Playing '..label..' - Spotify only allows starting a run of '
+          ..spotify.LikedSongsPlayBatch()..' saved tracks from here', false)
+      else
+        setPlaylistStatus('Playing '..label, false)
+      end
+      ui.toast(ui.Icons.Info, 'Playing '..label)
+
+      -- Spotify needs a moment before /me/player reports the new track
+      setTimeout(function()
+        spotify.getPlaybackState()
+      end, 1.5)
+    end)
+  end)
+end
+
+local function playlistGroup(playlist)
+  if playlist.isLikedSongs then return 1 end
+  if playlist.isSpotifyOwned then return 2 end
+  return 3
+end
+
+local function playlistMatchesSearch(playlist)
+  if playlistSearch == '' then return true end
+  local needle = playlistSearch:lower()
+  return playlist.name:lower():find(needle, 1, true) ~= nil
+    or playlist.ownerName:lower():find(needle, 1, true) ~= nil
+end
+
+local function drawPlaylistGroupHeader(label)
+  local cursor = ui.getCursor()
+  ui.pushDWriteFont(DWRITE_FONT..';Weight=Bold;')
+    ui.dwriteDrawTextClipped(label, 10,
+      vec2(cursor.x + 4, cursor.y + 4), vec2(cursor.x + ui.availableSpaceX() - 6, cursor.y + 18),
+      ui.Alignment.Start, ui.Alignment.Center, false, PLAYLIST_TEXT_FAINT)
+  ui.popDWriteFont()
+  ui.offsetCursorY(22)
+end
+
+local function drawPlaylistRow(playlist)
+  local isSelected = selectedPlaylist ~= nil and selectedPlaylist.id == playlist.id
+  local cursor = ui.getCursor()
+  local rowWidth = ui.availableSpaceX()
+  local artSize = PLAYLIST_ROW_HEIGHT - 8
+  local textX = cursor.x + artSize + 12
+  local textRight = cursor.x + rowWidth - 6
+
+  -- Cover
+  ui.setCursor(vec2(cursor.x + 2, cursor.y + 4))
+  ui.image(playlist.coverUrl ~= '' and playlist.coverUrl or 'icon.png', vec2(artSize, artSize))
+
+  ui.pushDWriteFont(DWRITE_FONT..';Weight=Bold;')
+    ui.dwriteDrawTextClipped(playlist.name, 14,
+      vec2(textX, cursor.y + 5), vec2(textRight, cursor.y + 23),
+      ui.Alignment.Start, ui.Alignment.Center, false, PLAYLIST_TEXT)
+  ui.popDWriteFont()
+
+  -- Liked Songs only learns its size once the library has been opened
+  local subtitle
+  if playlist.isLikedSongs and playlist.trackCount == 0 then
+    subtitle = 'Your saved tracks'
+  else
+    subtitle = playlist.trackCount..(playlist.trackCount == 1 and ' track' or ' tracks')
+    if playlist.ownerName ~= '' then
+      subtitle = subtitle..'  -  '..playlist.ownerName
+    end
+  end
+
+  ui.pushDWriteFont(DWRITE_FONT)
+    ui.dwriteDrawTextClipped(subtitle, 11,
+      vec2(textX, cursor.y + 23), vec2(textRight, cursor.y + 39),
+      ui.Alignment.Start, ui.Alignment.Center, false, PLAYLIST_TEXT_DIM)
+  ui.popDWriteFont()
+
+  -- Clickable overlay on top of the whole row
+  ui.setCursor(cursor)
+  local clicked = ui.selectable('##playlist_'..playlist.id, isSelected,
+    ui.SelectableFlags.AllowDoubleClick, vec2(rowWidth, PLAYLIST_ROW_HEIGHT))
+
+  if ui.itemHovered() then
+    ui.setTooltip(playlist.name..'\nClick to show tracks, double click to start playing')
+  end
+
+  if clicked then
+    if ui.mouseDoubleClicked(ui.MouseButton.Left) then
+      startPlaylist(playlist, nil, playlist.name)
+    end
+    if not isSelected then
+      selectedPlaylist = playlist
+      spotify.GetPlaylistTracks(playlist.id, false)
+    end
+  end
+end
+
+local function drawTrackRow(track, state)
+  local isCurrent = track.trackId ~= '' and track.trackId == state.trackId
+  local cursor = ui.getCursor()
+  local rowWidth = ui.availableSpaceX()
+  local artSize = TRACK_ROW_HEIGHT - 8
+  local artX = cursor.x + 30
+  local textX = artX + artSize + 8
+  local durationX = cursor.x + rowWidth - 48
+
+  -- Tracks Spotify can't play in this market are shown, but dimmed and inert
+  local unavailable = not track.isPlayable
+  local fade = unavailable and 0.35 or 1
+  local titleColor = (isCurrent and SPOTIFY_GREEN or PLAYLIST_TEXT) * rgbm(1, 1, 1, fade)
+  local dimColor = PLAYLIST_TEXT_DIM * rgbm(1, 1, 1, fade)
+  local numberColor = (isCurrent and SPOTIFY_GREEN or PLAYLIST_TEXT_FAINT) * rgbm(1, 1, 1, fade)
+
+  -- Album art
+  local artUrl = track.albumArtUrl ~= '' and track.albumArtUrl or 'icon.png'
+  ui.drawImageRounded(artUrl,
+    vec2(artX, cursor.y + 4), vec2(artX + artSize, cursor.y + 4 + artSize),
+    rgbm(1, 1, 1, fade), vec2(0, 0), vec2(1, 1), 3)
+
+  ui.pushDWriteFont(DWRITE_FONT)
+    -- Track number
+    ui.dwriteDrawTextClipped(tostring(track.position + 1), 12,
+      vec2(cursor.x + 2, cursor.y), vec2(cursor.x + 24, cursor.y + TRACK_ROW_HEIGHT),
+      ui.Alignment.End, ui.Alignment.Center, false, numberColor)
+
+    -- Artist
+    ui.dwriteDrawTextClipped(track.artistName, 11,
+      vec2(textX, cursor.y + 19), vec2(durationX - 8, cursor.y + 34),
+      ui.Alignment.Start, ui.Alignment.Center, false, dimColor)
+
+    -- Duration
+    ui.dwriteDrawTextClipped(formatDuration(track.duration), 11,
+      vec2(durationX, cursor.y), vec2(cursor.x + rowWidth - 6, cursor.y + TRACK_ROW_HEIGHT),
+      ui.Alignment.End, ui.Alignment.Center, false, dimColor)
+  ui.popDWriteFont()
+
+  ui.pushDWriteFont(DWRITE_FONT..';Weight=Bold;')
+    ui.dwriteDrawTextClipped(track.trackName, 13,
+      vec2(textX, cursor.y + 3), vec2(durationX - 8, cursor.y + 19),
+      ui.Alignment.Start, ui.Alignment.Center, false, titleColor)
+  ui.popDWriteFont()
+
+  -- Not using SelectableFlags.Disabled here: it would suppress hovering, and the
+  -- tooltip is what explains why the row is greyed out in the first place
+  ui.setCursor(cursor)
+  if ui.selectable('##pltrack_'..track.position, isCurrent, ui.SelectableFlags.None, vec2(rowWidth, TRACK_ROW_HEIGHT))
+    and not unavailable then
+    startPlaylist(selectedPlaylist, track.uri ~= '' and track.uri or track.position, track.trackName)
+  end
+
+  if ui.itemHovered() then
+    if unavailable then
+      ui.setTooltip(track.trackName..'\nNot available on Spotify in your region')
+    elseif track.isLocal then
+      ui.setTooltip(track.trackName..'\nLocal files cannot be started through the Spotify API')
+    else
+      ui.setTooltip(track.trackName..'\nPlay the playlist starting from this track')
+    end
+  end
+end
+
+function script.windowPlaylists(dt)
+  local config = spotify.getOauthConfig()
+  local state = spotify.playbackState
+
+  if config.refreshToken == '' or config.accessToken == '' then
+    ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 1, 0, 1))
+    ui.textWrapped('Please authenticate with Spotify first: open the Spotify Now Playing app and use its settings tab (top right of the window).')
+    ui.popStyleColor()
+    return
+  end
+
+  updateState(dt)
+
+  local playlists = spotify.playlists
+  local tracks = spotify.playlistTracks
+
+  -- Load the list the first time the window is shown
+  if not playlists.loaded and not playlists.loading and playlists.error == '' then
+    spotify.GetPlaylists(false)
+  end
+
+  -- Toolbar
+  if ui.button('Refresh', vec2(70, 24)) then
+    selectedPlaylist = nil
+    tracks.items = {}
+    tracks.playlistId = ''
+    tracks.error = ''
+    playlists.error = ''
+    spotify.GetPlaylists(false)
+  end
+
+  ui.sameLine()
+  ui.setNextItemWidth(math.max(80, ui.availableSpaceX() - 90))
+  playlistSearch = ui.inputText('Search playlists', playlistSearch,
+    bit.bor(ui.InputTextFlags.Placeholder, ui.InputTextFlags.ClearButton))
+
+  ui.sameLine()
+  if ui.checkbox('Shuffle', playlistShuffle) then
+    playlistShuffle = not playlistShuffle
+  end
+  if ui.itemHovered() then
+    ui.setTooltip('Shuffle the playlist when starting playback')
+  end
+
+  -- Result of the last play request, clears itself after a few seconds
+  if playlistStatus ~= '' then
+    playlistStatusTimer = playlistStatusTimer + dt
+    if playlistStatusTimer > 6 then
+      playlistStatus = ''
+    else
+      ui.pushStyleColor(ui.StyleColor.Text, playlistStatusError and rgbm(1, 0.35, 0.35, 1) or SPOTIFY_GREEN)
+      ui.textWrapped(playlistStatus)
+      ui.popStyleColor()
+    end
+  end
+
+  ui.separator()
+
+  local paneHeight = ui.availableSpaceY()
+  if paneHeight < 40 then return end
+  local leftWidth = math.clamp(ui.availableSpaceX() * 0.42, 150, 320)
+
+  -- Playlists
+  ui.childWindow('spotifyPlaylistsPane', vec2(leftWidth, paneHeight), true, function()
+    if playlists.error ~= '' then
+      ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 0.35, 0.35, 1))
+      ui.textWrapped(playlists.error)
+      ui.popStyleColor()
+      return
+    end
+
+    if #playlists.items == 0 then
+      ui.textWrapped(playlists.loading and 'Loading playlists...' or 'No playlists found on your account.')
+      return
+    end
+
+    local shown = 0
+    local lastGroup = nil
+    for _, playlist in ipairs(playlists.items) do
+      if playlistMatchesSearch(playlist) then
+        local group = playlistGroup(playlist)
+        if group ~= lastGroup then
+          lastGroup = group
+          drawPlaylistGroupHeader(PLAYLIST_GROUPS[group])
+        end
+        shown = shown + 1
+        drawPlaylistRow(playlist)
+      end
+    end
+
+    if shown == 0 then
+      ui.textWrapped('No playlist matches "'..playlistSearch..'".')
+    end
+
+    if playlists.hasMore then
+      ui.separator()
+      if playlists.loading then
+        ui.text('Loading...')
+      elseif ui.button('Load more ('..playlists.fetched..'/'..playlists.total..')', vec2(ui.availableSpaceX(), 24)) then
+        spotify.GetPlaylists(true)
+      end
+    end
+  end)
+
+  ui.sameLine()
+
+  -- Tracks of the selected playlist
+  ui.childWindow('spotifyPlaylistTracksPane', vec2(ui.availableSpaceX(), paneHeight), true, function()
+    if not selectedPlaylist then
+      ui.textWrapped('Select a playlist to see its tracks.')
+      ui.newLine()
+      ui.textWrapped('Double click a playlist to start it from the top, or click any track to start the playlist from that song.')
+      return
+    end
+
+    local paneWidth = ui.availableSpaceX()
+    local cursor = ui.getCursor()
+    local headerArt = 46
+
+    ui.image(selectedPlaylist.coverUrl ~= '' and selectedPlaylist.coverUrl or 'icon.png', vec2(headerArt, headerArt))
+
+    ui.pushDWriteFont(DWRITE_FONT..';Weight=Bold;')
+      ui.dwriteDrawTextClipped(selectedPlaylist.name, 15,
+        vec2(cursor.x + headerArt + 10, cursor.y + 2), vec2(cursor.x + paneWidth - 6, cursor.y + 22),
+        ui.Alignment.Start, ui.Alignment.Center, false, PLAYLIST_TEXT)
+    ui.popDWriteFont()
+
+    ui.setCursor(vec2(cursor.x + headerArt + 10, cursor.y + 24))
+    if ui.button(playlistShuffle and 'Shuffle Play' or 'Play', vec2(100, 22)) then
+      startPlaylist(selectedPlaylist, nil, selectedPlaylist.name)
+    end
+
+    ui.sameLine()
+    ui.pushStyleColor(ui.StyleColor.Text, PLAYLIST_TEXT_DIM)
+    ui.text(#tracks.items..'/'..selectedPlaylist.trackCount..' loaded')
+    ui.popStyleColor()
+
+    ui.setCursor(vec2(cursor.x, cursor.y + headerArt + 6))
+    ui.separator()
+
+    if tracks.error ~= '' then
+      ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 0.35, 0.35, 1))
+      ui.textWrapped(tracks.error)
+      ui.popStyleColor()
+      return
+    end
+
+    if #tracks.items == 0 then
+      ui.textWrapped(tracks.loading and 'Loading tracks...' or 'This playlist is empty.')
+      return
+    end
+
+    for _, track in ipairs(tracks.items) do
+      drawTrackRow(track, state)
+    end
+
+    if tracks.hasMore then
+      ui.separator()
+      if tracks.loading then
+        ui.text('Loading...')
+      elseif ui.button('Load more ('..#tracks.items..'/'..tracks.total..')', vec2(ui.availableSpaceX(), 24)) then
+        spotify.GetPlaylistTracks(selectedPlaylist.id, true)
+      end
+    end
+  end)
 end
