@@ -12,7 +12,7 @@ local SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token'
 local SPOTIFY_API_URL = 'https://api.spotify.com/v1'
 local AUTH_SERVER = 'http://127.0.0.1:9876'
 local REDIRECT_URI = AUTH_SERVER..'/callback'
-local SCOPE = 'user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative'
+local SCOPE = 'user-read-recently-played user-read-currently-playing user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative'
 local MAX_RETRIES = 5
 local PLAYLIST_PAGE_SIZE = 50
 local PLAYLIST_TRACK_PAGE_SIZE = 100
@@ -83,29 +83,36 @@ Spotify.playbackState = {
   dominantColor = rgbm(1, 1, 1, 1),
 }
 
--- User's playlists (Playlist Starter window)
-Spotify.playlists = {
-  items = {},
-  loading = false,
-  loaded = false,
-  error = '',
-  total = 0,
-  fetched = 0,
-  hasMore = false,
-  retriedAuth = false,
-}
+-- Replace the lists on sign-in so outstanding requests cannot populate a new user's browser.
+local function newList()
+  return { items = {}, loading = false, loaded = false, error = '', fetched = 0, total = 0, hasMore = false }
+end
 
--- Tracks of the currently opened playlist
-Spotify.playlistTracks = {
-  playlistId = '',
-  items = {},
-  loading = false,
-  error = '',
-  total = 0,
-  fetched = 0,
-  hasMore = false,
-  retriedAuth = false,
-}
+local session = 0
+local legacyRoutes = {}
+local refreshPending
+
+local function resetSession()
+  session = session + 1
+  legacyRoutes = {}
+  refreshPending = nil
+  Spotify.userId = ''
+  Spotify.retries = 0
+  Spotify.songHistory = {}
+  Spotify.playlists = newList()
+  Spotify.playlistTracks = newList()
+  Spotify.search = newList()
+  Spotify.recent = newList()
+  Spotify.queue = newList()
+  Spotify.playbackState.queue = Spotify.queue.items
+end
+resetSession()
+
+local function readJson(response)
+  if not response or not response.body or response.body == '' then return nil end
+  local ok, data = pcall(JSON.parse, response.body)
+  if ok and type(data) == 'table' then return data end
+end
 
 -- Load config from INI file to ac.storage
 function Spotify.loadConfigFile()
@@ -289,90 +296,56 @@ function Spotify.exchangeAuthCode(authCode, callback)
   
   Spotify.playbackState.error = ''
   
+  local account = session
   Spotify._ExchangeAuthCode(authCode, function(err, response)
-      if callback then callback(err, response) end
-      
-      -- Handle failed request
-      if err then
-        Spotify.playbackState.error = 'Token exchange failed: '..tostring(err)
-        if callback then callback(true, 'Token exchange failed: '..tostring(err)) end
-        ac.log('Spotify: Token exchange error: '..tostring(err))
-        return
-      end
-
-      local responseBody = response["body"]
-      if not responseBody or responseBody == '' then
-        Spotify.playbackState.error = 'Empty response from Spotify'
-        if callback then callback(true, 'Empty response') end
-        return
-      end
-
-      -- Extract tokens from response
-      local json = JSON.parse(responseBody)
-      local accessToken = json["access_token"]
-      local refreshToken = json["refresh_token"]
-      local expiresIn = tonumber(json["expires_in"]) or 3600
-
-      if accessToken and refreshToken then
-        oauthConfig.accessToken = accessToken
-        oauthConfig.refreshToken = refreshToken
-        oauthConfig.tokenExpiry = os.time() + expiresIn
-        Spotify.playbackState.error = ''
-        -- Save tokens to INI file
-        Spotify.saveConfigFile()
-        if callback then callback(false, 'Authentication successful') end
-        ac.log('Spotify: Successfully authenticated')
-      else
-        Spotify.playbackState.error = 'Failed to extract tokens from response'
-        if callback then callback(true, 'Token extraction failed') end
-        ac.log('Spotify: Token extraction failed. Response: '..responseBody)
-      end
-
+    if account ~= session then return end
+    local data = not err and readJson(response)
+    if not data or not data.access_token or not data.refresh_token then
+      Spotify.playbackState.error = 'Token exchange failed. Please authorize again.'
+      if callback then callback(true, Spotify.playbackState.error) end
+      return
     end
-  )
+
+    resetSession()
+    oauthConfig.accessToken = data.access_token
+    oauthConfig.refreshToken = data.refresh_token
+    oauthConfig.tokenExpiry = os.time() + (tonumber(data.expires_in) or 3600)
+    Spotify.playbackState.error = ''
+    Spotify.saveConfigFile()
+    if callback then callback(false, 'Authentication successful') end
+  end)
 end
 
--- Refresh access token using refresh token
+-- Polling and opening a tab can both encounter the same expired access token.
 function Spotify.refreshAccessToken(callback)
   if oauthConfig.refreshToken == '' then
-    ui.toast(ui.Icons.Warning, 'Refresh failed: No refresh token available')
     if callback then callback(true, 'No refresh token available') end
     return
   end
-  
-  Spotify._RefreshToken(
-    function(err, response)
-      -- Handle failed request
-      if err then
-        Spotify.playbackState.error = 'Token refresh failed: '..tostring(err)
-        ui.toast(ui.Icons.Warning, 'Refresh failed: '..tostring(err))
-        if callback then callback(true, tostring(err)) end
-        return
-      end
+  if refreshPending then
+    if callback then table.insert(refreshPending, callback) end
+    return
+  end
 
-      --parse response
-      local responseBody = response["body"]
-      local json = JSON.parse(responseBody)
-      ac.log('Spotify: Token refresh response: '..responseBody)
-
-      local accessToken = json["access_token"]
-      local expiresIn = tonumber(json["expires_in"]) or 3600
-
-      if accessToken then
-        ac.log("Token Refreshed")
-        --ui.toast(ui.Icons.Info, 'Token refreshed successfully')
-        oauthConfig.accessToken = accessToken
-        oauthConfig.tokenExpiry = os.time() + expiresIn
-        Spotify.saveConfigFile()
-        if callback then callback(false, 'Token refreshed') end
-      else
-        Spotify.playbackState.error = 'Failed to extract access token'
-        ui.toast(ui.Icons.Warning, 'Refresh failed: Could not extract access token from response')
-        if callback then callback(true, 'Token extraction failed') end
-      end
-
+  local pending = { callback }
+  refreshPending = pending
+  Spotify._RefreshToken(function(err, response)
+    if refreshPending ~= pending then return end
+    refreshPending = nil
+    local data = not err and readJson(response)
+    local failed = not (data and data.access_token)
+    local message = 'Token refreshed'
+    if failed then
+      message = 'Token refresh failed. Please re-authorize in settings.'
+      Spotify.playbackState.error = message
+      ui.toast(ui.Icons.Warning, message)
+    else
+      oauthConfig.accessToken = data.access_token
+      oauthConfig.refreshToken = data.refresh_token or oauthConfig.refreshToken
+      oauthConfig.tokenExpiry = os.time() + (tonumber(data.expires_in) or 3600)
     end
-  )
+    for _, done in ipairs(pending) do done(failed, message) end
+  end)
 end
 
 -- Check if token is expired and refresh if needed
@@ -391,6 +364,67 @@ function Spotify.ensureValidToken(callback)
   
   if callback then callback(false, '') end
   return true
+end
+
+-- Shared by the browser and library calls. Only try a legacy route on a
+-- definite rejection, never replay a write after a timeout, 429 or server error.
+local function request(method, path, done, options)
+  local legacyPath = options and options.legacy
+  local route = options and options.route
+  local body = options and options.body
+  local account = session
+  local retried = false
+  local function send(useLegacy, firstFailure)
+    if account ~= session then return end
+    local token = oauthConfig.accessToken
+    local headers = { Authorization = 'Bearer '..token, ['Content-Type'] = 'application/json' }
+    web.request(method, SPOTIFY_API_URL..(useLegacy and legacyPath or path), headers, body or '', function(err, response)
+      if account ~= session then return end
+      if err or not response then
+        done(tostring(err or 'No response from Spotify'))
+        return
+      end
+
+      local status = response.status
+      if status == 401 and not retried then
+        retried = true
+        if token ~= oauthConfig.accessToken then
+          send(useLegacy, firstFailure)
+        else
+          Spotify.refreshAccessToken(function(failed, msg)
+            if failed then done(msg) else send(useLegacy, firstFailure) end
+          end)
+        end
+        return
+      end
+
+      if status >= 200 and status < 300 then
+        if route then legacyRoutes[route] = useLegacy end
+        done(nil, response)
+        return
+      end
+      local unsupported = status == 404 or status == 405 or status == 410 or status == 501
+        or status == 400 or (status == 403 and not tostring(response.body):lower():find('scope', 1, true))
+      if legacyPath and not firstFailure and unsupported then
+        send(not useLegacy, response)
+        return
+      end
+      -- A restricted playlist can return 404 on /items and 403 on /tracks.
+      -- Show the error from the preferred route if neither is supported.
+      if firstFailure and unsupported then
+        response = firstFailure
+        status = response.status
+      end
+      local message = 'Spotify request failed (HTTP '..status..')'
+      if status == 429 then message = 'Spotify rate limit reached. Try again later.' end
+      if status == 401 then message = 'Please re-authorize in settings.' end
+      done(message, response)
+    end)
+  end
+
+  Spotify.ensureValidToken(function(failed, msg)
+    if failed then done(msg) else send(route and legacyRoutes[route] or false) end
+  end)
 end
 
 -- Set Volume
@@ -434,34 +468,11 @@ function Spotify.playerCommand(action, callback)
   end) 
 end
 
--- Skip Track
+-- The first item of /queue is upcoming, not necessarily the song just started.
 function Spotify.nextTrack()
   pushCurrentSongToHistory()
-  Spotify.playerCommand('next', function() 
-    Spotify._GetQueue(function(err, response) 
-      local json = JSON.parse(response["body"])
-      local queueItems = json.queue or {}
-      for i, item in ipairs(queueItems) do
-        if (i == 1) then
-          local js = {}
-          js.item = item
-          local song = parseTrackMetadata(js)
-
-          Spotify.playbackState.progress = 0
-          -- Track
-          Spotify.playbackState.trackName = song.trackName
-          Spotify.playbackState.duration = song.duration
-          Spotify.playbackState.artistName = song.artistName
-          Spotify.playbackState.trackUrl = song.trackUrl
-          -- Album
-          Spotify.playbackState.albumName = song.albumName
-          Spotify.playbackState.albumArtUrl = song.albumArtUrl
-          ui.onImageReady(song.albumArtUrl, function()
-            Spotify.extractDominantColor(song.albumArtUrl)
-          end)
-        end
-      end
-    end)
+  Spotify.playerCommand('next', function(err)
+    if not err then setTimeout(Spotify.getPlaybackState, 0.6) end
   end)
 end
 
@@ -489,31 +500,29 @@ function Spotify.prevTrack()
   end)
 end
 
--- Check if the current track is saved in the user's library
+-- /me/tracks is still used for listing saved tracks. Only contains and
+-- save/remove moved to /me/library, which expects URIs instead of IDs.
+local function libraryRequest(method, trackId, done)
+  local suffix = method == 'GET' and '/contains' or ''
+  request(method, '/me/library'..suffix..'?uris='..urlEncode('spotify:track:'..trackId), done, {
+    legacy = '/me/tracks'..suffix..'?ids='..urlEncode(trackId),
+    route = 'library:'..method,
+  })
+end
+
 function Spotify.checkIsLiked(trackId, callback)
   if not trackId or trackId == '' then
     if callback then callback(true, 'No track ID') end
     return
   end
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(has_error, ensure_token_err) end
+  libraryRequest('GET', trackId, function(err, response)
+    local data = not err and readJson(response)
+    if not data or type(data[1]) ~= 'boolean' then
+      if callback then callback(true, err or 'Invalid library response') end
       return
     end
-
-    Spotify._CheckLiked(trackId, function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
-      end
-
-      local json = JSON.parse(response["body"])
-      if json and type(json) == 'table' and json[1] ~= nil then
-        Spotify.playbackState.isLiked = json[1] == true
-      end
-      if callback then callback(false, Spotify.playbackState.isLiked) end
-    end)
+    if Spotify.playbackState.trackId == trackId then Spotify.playbackState.isLiked = data[1] end
+    if callback then callback(false, data[1]) end
   end)
 end
 
@@ -652,57 +661,31 @@ function Spotify.extractDominantColor(albumArtUrl, callback)
 end
 
 -- Save (like) the current track
-function Spotify.likeTrack(callback)
-  local trackId = Spotify.playbackState.trackId
-  if not trackId or trackId == '' then
+local function setLiked(liked, callback)
+  local state = Spotify.playbackState
+  local trackId = state.trackId
+  if trackId == '' or state.type ~= 'track' then
     if callback then callback(true, 'No track ID') end
     return
   end
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(has_error, ensure_token_err) end
+  libraryRequest(liked and 'PUT' or 'DELETE', trackId, function(err)
+    if err then
+      ui.toast(ui.Icons.Warning, err)
+      if callback then callback(true, err) end
       return
     end
-
-    Spotify._SaveTrack(trackId, function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
-      end
-
-      Spotify.playbackState.isLiked = true
-      ui.toast(ui.Icons.Heart, 'Added to Liked Songs')
-      if callback then callback(false, true) end
-    end)
+    if state.trackId == trackId then state.isLiked = liked end
+    ui.toast(ui.Icons.Heart, liked and 'Added to Liked Songs' or 'Removed from Liked Songs')
+    if callback then callback(false, liked) end
   end)
 end
 
--- Remove (unlike) the current track
+function Spotify.likeTrack(callback)
+  setLiked(true, callback)
+end
+
 function Spotify.unlikeTrack(callback)
-  local trackId = Spotify.playbackState.trackId
-  if not trackId or trackId == '' then
-    if callback then callback(true, 'No track ID') end
-    return
-  end
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(has_error, ensure_token_err) end
-      return
-    end
-
-    Spotify._RemoveTrack(trackId, function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
-      end
-
-      Spotify.playbackState.isLiked = false
-      ui.toast(ui.Icons.Heart, 'Removed from Liked Songs')
-      if callback then callback(false, false) end
-    end)
-  end)
+  setLiked(false, callback)
 end
 
 -- Play
@@ -719,106 +702,56 @@ end
 
 -- Get Playback State and currently playing track info
 function Spotify.getPlaybackState()
+  local state = Spotify.playbackState
+  if Spotify.retries >= MAX_RETRIES then return end
 
-  -- Prevent infinite retry loops
-  if Spotify.retries >= MAX_RETRIES then
-    Spotify.playbackState.error = 'Maximum retries reached. Please check your authentication.'
-    return
-  end
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
+  request('GET', '/me/player?additional_types=track,episode', function(err, response)
+    if err then
+      state.error = err
+      if response and (response.status == 401 or response.status == 403) then
+        Spotify.retries = Spotify.retries + 1
+      end
       return
     end
+    Spotify.retries = 0
+    state.error = ''
+    local json = readJson(response)
+    if not json or type(json.item) ~= 'table' then
+      Spotify.clearPlaybackState()
+      return
+    end
+    state.isPlaying = json.is_playing or false
+    state.progress = json.progress_ms or 0
+    local song = parseTrackMetadata(json)
+    local trackChanged = song.trackId ~= state.trackId
+    state.trackName = song.trackName
+    state.duration = song.duration
+    state.artistName = song.artistName
+    state.trackUrl = song.trackUrl
+    state.trackId = song.trackId
+    state.albumName = song.albumName
+    state.albumArtUrl = song.albumArtUrl
+    state.type = song.currently_playing_type
 
-    Spotify.playbackState.error = ''
-    Spotify._GetPlayerState(function(err, response)
-
-      -- Handle failed request
-        if err then
-          Spotify.playbackState.error = 'Failed to fetch track: '..tostring(err)
-          ac.error('Spotify: Fetch error: '..tostring(err))
-          return
-        end
-
-      -- Handle expired token
-      if response["status"] == 401 then
-        Spotify.refreshAccessToken(function (refresh_err, err_msg)
-          if refresh_err then
-            Spotify.playbackState.error = 'Token refresh failed: '..err_msg
-            Spotify.retries = Spotify.retries + 1
-          else
-            -- Try again to fetch playback state after successful token refresh
-            Spotify.getPlaybackState()
-          end
+    if trackChanged then
+      state.isLiked = false
+      if state.type == 'track' then Spotify.checkIsLiked(song.trackId) end
+      if song.albumArtUrl ~= '' then
+        ui.onImageReady(song.albumArtUrl, function()
+          Spotify.extractDominantColor(song.albumArtUrl)
         end)
-      elseif response["status"] == 403 then
-        Spotify.playbackState.error = 'Forbidden: '..response["body"]
-        Spotify.retries = MAX_RETRIES
-        ac.log('Spotify: Forbidden response: ', response)
-      else
-        Spotify.playbackState.error = ''
-        -- Parse response and update playback state
-        local responseBody = response["body"]
-
-        -- Handle empty response / (no track playing)
-        if not responseBody or responseBody == '' then
-          Spotify.playbackState.trackName = 'Nothing playing'
-          Spotify.playbackState.artistName = 'N/A'
-          Spotify.playbackState.albumName = ''
-          Spotify.playbackState.isPlaying = false
-          return
-        end
-
-        local json = JSON.parse(responseBody)
-      
-        -- Extract data from parsed JSON
-        Spotify.playbackState.isPlaying = json.is_playing or false
-        Spotify.playbackState.progress = json.progress_ms or 0
-
-        local song = parseTrackMetadata(json)
-        local trackChanged = song.trackId ~= Spotify.playbackState.trackId
-        -- Track
-        Spotify.playbackState.trackName = song.trackName
-        Spotify.playbackState.duration = song.duration
-        Spotify.playbackState.artistName = song.artistName
-        Spotify.playbackState.trackUrl = song.trackUrl
-        Spotify.playbackState.trackId = song.trackId
-        -- Album
-        Spotify.playbackState.albumName = song.albumName
-        Spotify.playbackState.albumArtUrl = song.albumArtUrl
-
-        Spotify.playbackState.type = song.currently_playing_type or 'track'
-
-        -- Check liked status and extract dominant color when track changes
-        if trackChanged then
-          Spotify.playbackState.isLiked = false
-          Spotify.checkIsLiked(song.trackId)
-          -- Extract dominant color from album art
-          if song.albumArtUrl and song.albumArtUrl ~= '' then
-            ui.onImageReady(song.albumArtUrl, function()
-              Spotify.extractDominantColor(song.albumArtUrl)
-            end)
-          end
-        end
-
-        -- Get Volume Data
-        local device = json.device
-        if device and device.volume_percent then
-          Spotify.playbackState.volume = device.volume_percent
-        end
-        
-        Spotify.playbackState.lastUpdate = os.time()
-
       end
-    end)
-
+    end
+    if json.device and json.device.volume_percent then state.volume = json.device.volume_percent end
+    state.lastUpdate = os.time()
   end)
-  
 end
 
 -- Clear playback state (used when auth fails or no track playing)
 function Spotify.clearPlaybackState()
+  Spotify.playbackState.trackId = ''
+  Spotify.playbackState.trackUrl = ''
+  Spotify.playbackState.isLiked = false
   Spotify.playbackState.trackName = 'Nothing playing'
   Spotify.playbackState.artistName = 'N/A'
   Spotify.playbackState.albumName = ''
@@ -834,50 +767,23 @@ function Spotify.getOauthConfig()
   return oauthConfig
 end
 
--- Get Queue
-function Spotify.GetQueue()
-  Spotify._GetQueue(function (err, response)
-      if response.status == 200 then
-        local responseBody = response["body"]
-        local json = JSON.parse(responseBody)
-        local queueItems = json.queue or {}
-        local parsedQueueItems = {}
-        for i, item in ipairs(queueItems) do
-          local trackName = item.name or 'Unknown Track'
-          local artistName = (item.artists and #item.artists > 0 and item.artists[1].name) or 'Unknown Artist'
-          local albumArtUrl = (item.album and item.album.images and #item.album.images > 0 and item.album.images[2].url) or ''
-          local queueItem = {
-            trackName = trackName,
-            artistName = artistName,
-            albumArtUrl = albumArtUrl
-          }
-          table.insert(parsedQueueItems, queueItem)
-        end
-        Spotify.playbackState.queue = parsedQueueItems
-      else
-        ac.log('Spotify: Failed to fetch queue. Status: '..response.status)
-      end
-  end)
+function Spotify.clearAuthentication()
+  oauthConfig.refreshToken = ''
+  oauthConfig.accessToken = ''
+  oauthConfig.tokenExpiry = 0
+  resetSession()
+  Spotify.clearPlaybackState()
 end
 
--- Add track to queue by Track ID
-function Spotify.AddToQueue(trackId)
-  if not trackId or trackId == '' then
+function Spotify.AddToQueue(trackId, callback)
+  if not trackId or not trackId:match('^%w+$') then
+    if callback then callback(true, 'Invalid track ID') end
     return
   end
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      ac.error('Spotify: Cannot add to queue - '..ensure_token_err)
-      return
-    end
-
-    Spotify._AddToQueue(trackId, function(err, response)
-      if err then
-        ac.error('Spotify: Add to queue error: '..tostring(err))
-        return
-      end
-    end)
+  request('POST', '/me/player/queue?uri='..urlEncode('spotify:track:'..trackId), function(err, response)
+    if response and response.status == 404 then err = 'Open Spotify and start playback before adding to the queue.' end
+    if not err then Spotify.queue.dirty = true end
+    if callback then callback(err ~= nil, err) end
   end)
 end
 
@@ -900,21 +806,37 @@ function Spotify.Seek(positionMs)
   end)
 end
 
---[[
-  Playlists
-]]
+-- Music Browser
 
--- Turn an unexpected API response into something worth showing in the UI
-local function describeApiError(response, what)
-  local status = response and response.status or 0
-  if status == 403 then
-    return 'No permission to read '..what..'. Re-authenticate in the settings tab to grant playlist access.'
-  elseif status == 429 then
-    return 'Rate limited by Spotify, try again in a moment.'
-  elseif status == 404 then
-    return what:sub(1, 1):upper()..what:sub(2)..' not found.'
-  end
-  return 'Failed to load '..what..' (HTTP '..tostring(status)..')'
+-- A new selection or query supersedes the last one, even for A -> B -> A.
+local function loadList(list, path, parse, options)
+  local pending = {}
+  list.pending = pending
+  list.loading = true
+  list.error = ''
+  request('GET', path, function(err, response)
+    if list.pending ~= pending then return end
+    list.loading = false
+    list.loaded = false
+    if err then
+      if response and response.status == 403 and options and options.forbidden then err = options.forbidden end
+      if response and response.status == 404 and list == Spotify.queue then
+        err = 'Open Spotify and start playback on a device to see the queue.'
+      end
+      if response and response.status == 404 and list.playlistId then
+        err = 'Playlist unavailable. Spotify editorial and some private playlists cannot be browsed.'
+      end
+      list.error = err
+      return
+    end
+    local data = readJson(response)
+    if response.status == 204 and list == Spotify.queue then data = { queue = {} } end
+    if data and parse(data) then
+      list.loaded = true
+    else
+      list.error = 'Could not read the Spotify response.'
+    end
+  end, options)
 end
 
 -- Pick the smallest available cover (thumbnails don't need the 640px one)
@@ -935,7 +857,7 @@ local function parsePlaylist(item)
     ownerName = (item.owner and item.owner.display_name) or '',
     -- Discover Weekly, Release Radar, daylist and friends are owned by 'spotify'
     isSpotifyOwned = ownerId == 'spotify',
-    trackCount = (item.tracks and item.tracks.total) or 0,
+    trackCount = (item.items and item.items.total) or (item.tracks and item.tracks.total) or 0,
     coverUrl = smallestImageUrl(item.images),
   }
 end
@@ -977,215 +899,190 @@ local function sortPlaylists(list)
   list.items = ordered
 end
 
-local function findPlaylist(playlistId)
-  for _, playlist in ipairs(Spotify.playlists.items) do
-    if playlist.id == playlistId then return playlist end
-  end
-  return nil
+-- Track objects occur directly in the queue and search results, under
+-- "item" in modern playlist responses and under "track" in older ones.
+local function parseSong(track, position, isLocal)
+  if type(track) ~= 'table' or not track.name then return nil end
+  local song = parseTrackMetadata({ item = track, currently_playing_type = track.type })
+  song.position = position
+  song.uri = track.uri or (track.id and 'spotify:'..(track.type or 'track')..':'..track.id) or ''
+  song.albumArtUrl = smallestImageUrl(track.album and track.album.images or track.images)
+  song.isLocal = isLocal or track.is_local == true
+  song.isPlayable = not song.isLocal and track.is_playable ~= false and song.uri ~= ''
+  return song
 end
 
--- Parse one entry of /playlists/{id}/tracks. `position` is the index within the
--- whole playlist, which is what /me/player/play expects as its offset.
-local function parsePlaylistTrack(entry, position)
-  local track = entry and entry.track
-  if not track or type(track) ~= 'table' then return nil end
-
-  local artistName = 'Unknown Artist'
-  if track.artists and #track.artists > 0 then
-    local names = {}
-    for _, artist in ipairs(track.artists) do
-      table.insert(names, artist.name)
-    end
-    artistName = table.concat(names, ', ')
-  end
-
-  return {
-    position = position,
-    trackId = track.id or '',
-    uri = track.uri or '',
-    trackName = track.name or 'Unknown Track',
-    artistName = artistName,
-    albumName = (track.album and track.album.name) or '',
-    albumArtUrl = smallestImageUrl(track.album and track.album.images),
-    duration = track.duration_ms or 0,
-    isLocal = entry.is_local == true,
-    -- Absent unless the request carried a market, so treat "unknown" as playable
-    isPlayable = track.is_playable ~= false,
-  }
+local function finishPage(list, data, offset)
+  -- Count skipped/unavailable entries too so the next offset stays correct.
+  list.fetched = offset + #data.items
+  list.total = data.total or list.fetched
+  list.hasMore = #data.items > 0 and list.fetched < list.total
 end
 
--- Get the user's playlists. Pass `append` to load the next page onto the current list.
+local playlistPermission = 'Playlist access denied. Clear Authentication in settings and authorize again to grant playlist access.'
+
 function Spotify.GetPlaylists(append)
   local list = Spotify.playlists
   if list.loading then return end
-
-  -- Paging offset counts rows Spotify returned, not rows that survived parsing
   local offset = append and list.fetched or 0
-  list.loading = true
-  list.error = ''
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      list.loading = false
-      list.error = tostring(ensure_token_err)
-      return
+  loadList(list, '/me/playlists?limit='..PLAYLIST_PAGE_SIZE..'&offset='..offset, function(data)
+    if type(data.items) ~= 'table' then return false end
+    if not append then list.items = { likedSongsEntry() } end
+    for _, item in ipairs(data.items) do
+      local playlist = parsePlaylist(item)
+      if playlist then table.insert(list.items, playlist) end
     end
-
-    Spotify._GetPlaylists(PLAYLIST_PAGE_SIZE, offset, function(err, response)
-      list.loading = false
-
-      if err then
-        list.error = 'Failed to fetch playlists: '..tostring(err)
-        ac.error('Spotify: Playlists error: '..tostring(err))
-        return
-      end
-
-      -- Refresh the token and retry, but only once, so a token Spotify keeps
-      -- rejecting can't spin us in a loop
-      if response.status == 401 and not list.retriedAuth then
-        list.retriedAuth = true
-        Spotify.refreshAccessToken(function(refresh_err)
-          if not refresh_err then Spotify.GetPlaylists(append) end
-        end)
-        return
-      end
-
-      if response.status ~= 200 then
-        list.error = describeApiError(response, 'playlists')
-        ac.log('Spotify: Playlists request failed: '..tostring(response.status)..' '..tostring(response.body))
-        return
-      end
-
-      local json = JSON.parse(response['body'])
-      if not json or not json.items then
-        list.error = 'Could not read playlist response'
-        return
-      end
-
-      if not append then
-        list.items = { likedSongsEntry() }
-      end
-
-      for _, item in ipairs(json.items) do
-        local playlist = parsePlaylist(item)
-        if playlist then table.insert(list.items, playlist) end
-      end
-
-      sortPlaylists(list)
-
-      list.fetched = offset + #json.items
-      list.total = json.total or list.fetched
-      list.hasMore = list.fetched < list.total
-      list.retriedAuth = false
-      list.loaded = true
-    end)
-  end)
+    sortPlaylists(list)
+    finishPage(list, data, offset)
+    return true
+  end, { forbidden = playlistPermission })
 end
 
--- Set to false if Spotify ever rejects `market=from_token`, so we stop sending it
-local playlistMarketSupported = true
-
--- Get the tracks of a playlist. Pass `append` to load the next page onto the current list.
 function Spotify.GetPlaylistTracks(playlistId, append)
   if not playlistId or playlistId == '' then return end
-
+  if not append or Spotify.playlistTracks.playlistId ~= playlistId then
+    Spotify.playlistTracks = newList()
+  end
   local list = Spotify.playlistTracks
-  if list.loading and list.playlistId == playlistId then return end
-
-  local offset = 0
-  if append and list.playlistId == playlistId then
-    offset = list.fetched
-  else
-    list.items = {}
-    list.fetched = 0
-    list.total = 0
-    list.hasMore = false
+  if list.loading then return end
+  list.playlistId = playlistId
+  local offset = list.fetched
+  local liked = playlistId == Spotify.LIKED_SONGS_ID
+  local path = '/me/tracks?limit='..LIKED_SONGS_PAGE_SIZE..'&offset='..offset
+  local legacy
+  if not liked then
+    -- The signed-in user's market is implicit. Avoid a field projection here:
+    -- older apps can receive "track" even when /items is supported.
+    local base = '/playlists/'..urlEncode(playlistId)
+    local page = '?limit='..PLAYLIST_TRACK_PAGE_SIZE..'&offset='..offset
+    path = base..'/items'..page
+    legacy = base..'/tracks'..page
   end
 
-  list.playlistId = playlistId
-  list.loading = true
-  list.error = ''
-
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      list.loading = false
-      list.error = tostring(ensure_token_err)
-      return
-    end
-
-    local isLiked = playlistId == Spotify.LIKED_SONGS_ID
-    local pageSize = isLiked and LIKED_SONGS_PAGE_SIZE or PLAYLIST_TRACK_PAGE_SIZE
-    local useMarket = playlistMarketSupported
-
-    local function fetch(handler)
-      if isLiked then
-        Spotify._GetLikedTracks(pageSize, offset, useMarket, handler)
-      else
-        Spotify._GetPlaylistTracks(playlistId, pageSize, offset, useMarket, handler)
+  loadList(list, path, function(data)
+    if type(data.items) ~= 'table' then return false end
+    for i, entry in ipairs(data.items) do
+      if type(entry) == 'table' then
+        local song = parseSong(entry.item or entry.track, offset + i - 1, entry.is_local)
+        if song then table.insert(list.items, song) end
       end
     end
+    finishPage(list, data, offset)
+    for _, playlist in ipairs(Spotify.playlists.items) do
+      if playlist.id == playlistId then playlist.trackCount = list.total end
+    end
+    return true
+  end, {
+    forbidden = liked and 'Please re-authorize in settings to grant library access.' or playlistPermission,
+    legacy = legacy,
+    route = legacy and 'playlistItems',
+  })
+end
 
-    fetch(function(err, response)
-      -- A different playlist was opened while this request was in flight
-      if list.playlistId ~= playlistId then return end
-      list.loading = false
+function Spotify.GetQueue()
+  local list = Spotify.queue
+  if list.loading then return end
+  list.dirty = false
+  list.trackId = Spotify.playbackState.trackId
+  list.updated = os.time()
+  loadList(list, '/me/player/queue', function(data)
+    if type(data.queue) ~= 'table' then return false end
+    list.current = parseSong(data.currently_playing, 0)
+    list.items = {}
+    for i, item in ipairs(data.queue) do
+      local song = parseSong(item, i - 1)
+      if song then table.insert(list.items, song) end
+    end
+    Spotify.playbackState.queue = list.items
+    return true
+  end, { forbidden = 'Queue access denied. Check your Spotify account and playback permissions.' })
+end
 
-      if err then
-        list.error = 'Failed to fetch tracks: '..tostring(err)
-        ac.error('Spotify: Playlist tracks error: '..tostring(err))
-        return
-      end
-
-      if response.status == 401 and not list.retriedAuth then
-        list.retriedAuth = true
-        Spotify.refreshAccessToken(function(refresh_err)
-          if not refresh_err then Spotify.GetPlaylistTracks(playlistId, append) end
-        end)
-        return
-      end
-
-      -- Market param refused: drop it and try again, availability info is optional
-      if response.status == 400 and useMarket then
-        ac.log('Spotify: market=from_token rejected, retrying without availability info')
-        playlistMarketSupported = false
-        Spotify.GetPlaylistTracks(playlistId, append)
-        return
-      end
-
-      if response.status ~= 200 then
-        local playlist = findPlaylist(playlistId)
-        if response.status == 404 and playlist and playlist.isSpotifyOwned then
-          list.error = 'Spotify only lets developer apps approved before November 2024 read its own playlists.'
-        else
-          list.error = describeApiError(response, 'tracks')
+function Spotify.GetRecentlyPlayed()
+  local list = Spotify.recent
+  if list.loading then return end
+  list.updated = os.time()
+  loadList(list, '/me/player/recently-played?limit=50', function(data)
+    if type(data.items) ~= 'table' then return false end
+    list.items = {}
+    for i, entry in ipairs(data.items) do
+      if type(entry) == 'table' then
+        local song = parseSong(entry.track or entry.item, i - 1)
+        if song then
+          song.playedAt = entry.played_at
+          table.insert(list.items, song)
         end
-        ac.log('Spotify: Playlist tracks request failed: '..tostring(response.status)..' '..tostring(response.body))
-        return
       end
+    end
+    return true
+  end, {
+    forbidden = 'Recently Played needs a new permission. In Spotify Now Playing settings, click Clear Authentication and authorize again. Other tabs still work.'
+  })
+end
 
-      local json = JSON.parse(response['body'])
-      if not json or not json.items then
-        list.error = 'Could not read track response'
-        return
+local searchTypes = { 'track', 'playlist', 'album', 'artist' }
+local searchLimit = 10
+
+local function searchResult(item, kind, position)
+  if type(item) ~= 'table' or not item.id or not item.name then return nil end
+  local result
+  if kind == 'track' then
+    result = parseSong(item, position)
+  elseif kind == 'playlist' then
+    result = parsePlaylist(item)
+  elseif kind == 'album' or kind == 'artist' then
+    result = {
+      name = item.name,
+      coverUrl = smallestImageUrl(item.images),
+      uri = item.uri or 'spotify:'..kind..':'..item.id,
+      ownerName = item.artists and item.artists[1] and item.artists[1].name or '',
+    }
+  end
+  if result then result.kind = kind end
+  return result
+end
+
+function Spotify.Search(query, offset)
+  query = query:match('^%s*(.-)%s*$')
+  offset = offset or 0
+  local list = Spotify.search
+  list.query = query
+  list.offset = offset
+  list.resetScroll = true
+  list.step = searchLimit
+  list.items = {}
+  list.hasMore = false
+  if query == '' then
+    Spotify.search = newList()
+    return
+  end
+  local path = '/search?q='..urlEncode(query)..'&type='..table.concat(searchTypes, ',')
+    ..'&limit='..searchLimit..'&offset='..offset
+  local best = offset == 0
+  loadList(list, best and path..'&best_match=true' or path, function(data)
+    local top = best and data.best_match and data.best_match.items and data.best_match.items[1]
+    local first = top and searchResult(top, top.type, 0)
+    if first then
+      first.best = true
+      table.insert(list.items, first)
+    end
+    local valid = first ~= nil
+    for _, kind in ipairs(searchTypes) do
+      local page = data[kind..'s']
+      if page and type(page.items) == 'table' then
+        valid = true
+        -- Search results can contain nulls, especially for playlists.
+        for i = 1, searchLimit do
+          local row = searchResult(page.items[i], kind, offset + i - 1)
+          if row and (not first or row.uri ~= first.uri) then table.insert(list.items, row) end
+        end
+        if offset + searchLimit < 1000 and (page.next or (page.total or 0) > offset + searchLimit) then
+          list.hasMore = true
+        end
       end
-
-      for i, entry in ipairs(json.items) do
-        local track = parsePlaylistTrack(entry, offset + i - 1)
-        if track then table.insert(list.items, track) end
-      end
-
-      list.fetched = offset + #json.items
-      list.total = json.total or list.fetched
-      list.hasMore = list.fetched < list.total
-      list.retriedAuth = false
-
-      -- The virtual row has no track count of its own until the library is read
-      local entry = findPlaylist(playlistId)
-      if entry and entry.isLikedSongs then
-        entry.trackCount = list.total
-      end
-    end)
-  end)
+    end
+    return valid
+  end, best and { legacy = path, route = 'search' } or nil)
 end
 
 -- Get the current user's profile, cached: only needed for the collection URI
@@ -1195,33 +1092,14 @@ function Spotify.GetCurrentUser(callback)
     return
   end
 
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(true, tostring(ensure_token_err)) end
+  request('GET', '/me', function(err, response)
+    local data = not err and readJson(response)
+    if not data or not data.id then
+      if callback then callback(true, err or 'Could not read your Spotify profile') end
       return
     end
-
-    Spotify._GetCurrentUser(function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
-      end
-
-      if response.status ~= 200 then
-        ac.log('Spotify: Profile request failed: '..tostring(response.status)..' '..tostring(response.body))
-        if callback then callback(true, 'Could not read your Spotify profile') end
-        return
-      end
-
-      local json = JSON.parse(response['body'])
-      Spotify.userId = (json and json.id) or ''
-      if Spotify.userId == '' then
-        if callback then callback(true, 'Spotify profile had no user id') end
-        return
-      end
-
-      if callback then callback(false, Spotify.userId) end
-    end)
+    Spotify.userId = data.id
+    if callback then callback(false, Spotify.userId) end
   end)
 end
 
@@ -1243,31 +1121,6 @@ local function buildPlayBody(contextUri, startAt)
   return '{"context_uri":"'..contextUri..'","position_ms":0}'
 end
 
-local function handlePlayResponse(err, response, callback)
-  if err then
-    if callback then callback(true, tostring(err)) end
-    return
-  end
-
-  local status = response.status
-  if status == 200 or status == 202 or status == 204 then
-    Spotify.playbackState.isPlaying = true
-    Spotify.retries = 0
-    if callback then callback(false, 'Playback started') end
-    return
-  end
-
-  ac.log('Spotify: Play request failed: '..tostring(status)..' '..tostring(response.body))
-
-  if status == 403 then
-    if callback then callback(true, 'Playback control requires Spotify Premium') end
-  elseif status == 404 then
-    if callback then callback(true, 'No active Spotify device found') end
-  else
-    if callback then callback(true, 'Playback failed (HTTP '..tostring(status)..')') end
-  end
-end
-
 -- Explicit list of tracks to play, used where a context offset isn't allowed
 local function buildUrisBody(uris)
   local quoted = {}
@@ -1280,57 +1133,47 @@ end
 -- Send a /me/player/play body. If nothing is currently active, finds the best
 -- available device and retries once there.
 local function startPlayback(body, callback)
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(true, tostring(ensure_token_err)) end
-      return
+  local function finish(err, response)
+    if not err then
+      Spotify.playbackState.isPlaying = true
+      Spotify.queue.dirty = true
+      Spotify.retries = 0
+    elseif response and response.status == 403 then
+      err = 'Playback denied. Check Spotify Premium and device permissions.'
+    elseif response and response.status == 404 then
+      err = 'No active Spotify device found'
     end
+    if callback then callback(err ~= nil, err or 'Playback started') end
+  end
 
-    Spotify._PlayContext(body, nil, function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
+  request('PUT', '/me/player/play', function(err, response)
+    if not response or response.status ~= 404 then return finish(err, response) end
+    request('GET', '/me/player/devices', function(deviceErr, result)
+      local data = not deviceErr and readJson(result)
+      local target
+      for _, device in ipairs(data and data.devices or {}) do
+        if device.id and not device.is_restricted then
+          target = target or device.id
+          if device.is_active then target = device.id break end
+        end
       end
-
-      -- 404 here means "no active device", so find one and try again
-      if response.status == 404 then
-        Spotify._GetDevices(function(devErr, devResponse)
-          if devErr or devResponse.status ~= 200 then
-            if callback then callback(true, 'No active Spotify device found') end
-            return
-          end
-
-          local json = JSON.parse(devResponse['body'])
-          local devices = (json and json.devices) or {}
-          local target = nil
-          for _, device in ipairs(devices) do
-            if device.is_active then
-              target = device
-              break
-            elseif not target and not device.is_restricted then
-              target = device
-            end
-          end
-
-          if not target then
-            if callback then callback(true, 'No Spotify device available. Open Spotify on your phone or PC first.') end
-            return
-          end
-
-          Spotify._PlayContext(body, target.id, function(retryErr, retryResponse)
-            handlePlayResponse(retryErr, retryResponse, callback)
-          end)
-        end)
-        return
+      if not target then
+        return finish(deviceErr or 'No Spotify device available. Open Spotify on your phone or PC first.')
       end
-
-      handlePlayResponse(nil, response, callback)
+      request('PUT', '/me/player/play?device_id='..urlEncode(target), finish, { body = body })
     end)
-  end)
+  end, { body = body })
 end
 
--- Start playing a context (playlist/album), optionally from a given track,
--- addressed either by track URI (preferred) or by 0-based index
+function Spotify.PlayTrack(uri, callback)
+  if not uri or not uri:match('^spotify:track:%w+$') then
+    if callback then callback(true, 'Invalid track URI') end
+    return
+  end
+  startPlayback(buildUrisBody({ uri }), callback)
+end
+
+-- Start playing a context, optionally from a given track
 function Spotify.PlayContext(contextUri, startAt, callback)
   if not contextUri or contextUri == '' then
     if callback then callback(true, 'No context URI') end
@@ -1360,7 +1203,7 @@ local function likedUrisFrom(startAtUri)
     if not started and track.uri == startAtUri then
       started = true
     end
-    if started and track.uri ~= '' then
+    if started and track.isPlayable and track.uri ~= '' then
       table.insert(uris, track.uri)
       if #uris >= LIKED_SONGS_PLAY_BATCH then break end
     end
@@ -1398,27 +1241,8 @@ end
 
 -- Toggle shuffle mode
 function Spotify.SetShuffle(enabled, callback)
-  Spotify.ensureValidToken(function(has_error, ensure_token_err)
-    if has_error then
-      if callback then callback(true, tostring(ensure_token_err)) end
-      return
-    end
-
-    Spotify._SetShuffle(enabled, function(err, response)
-      if err then
-        if callback then callback(true, tostring(err)) end
-        return
-      end
-
-      local status = response.status
-      if status ~= 200 and status ~= 202 and status ~= 204 then
-        ac.log('Spotify: Shuffle request failed: '..tostring(status)..' '..tostring(response.body))
-        if callback then callback(true, 'Could not set shuffle (HTTP '..tostring(status)..')') end
-        return
-      end
-
-      if callback then callback(false, enabled) end
-    end)
+  request('PUT', '/me/player/shuffle?state='..tostring(enabled), function(err)
+    if callback then callback(err ~= nil, err or enabled) end
   end)
 end
 
@@ -1474,19 +1298,6 @@ function Spotify._ExchangeAuthCode(authCode, callback)
 
 end
 
--- /me/player - get current playback state and track info
-function Spotify._GetPlayerState(callback)
-  local headers = {}
-  headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  headers['Content-Type'] = 'application/json; charset=utf-8'
-  web.request('GET',
-    SPOTIFY_API_URL..'/me/player?additional_types=track,episode',
-    headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
 -- /me/player/currently-playing - get current track info and playback state
 function Spotify._GetCurrentlyPlaying(callback)
   local headers = {}
@@ -1528,60 +1339,6 @@ function Spotify._PlayerCommand(action, callback)
   )
 end
 
--- /me/tracks/contains?ids={id} - check if track is in user's library
-function Spotify._CheckLiked(trackId, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  web.request('GET',
-    SPOTIFY_API_URL..'/me/tracks/contains?ids='..trackId,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/tracks?ids={id} - save track to user's library
-function Spotify._SaveTrack(trackId, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  auth_headers['Content-Type'] = 'application/json'
-
-  web.request('PUT',
-    SPOTIFY_API_URL..'/me/tracks?ids='..trackId,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/tracks?ids={id} - remove track from user's library
-function Spotify._RemoveTrack(trackId, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  auth_headers['Content-Type'] = 'application/json'
-
-  web.request('DELETE',
-    SPOTIFY_API_URL..'/me/tracks?ids='..trackId,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/player/queue - get current queue
-function Spotify._GetQueue(callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  web.request('GET',
-    SPOTIFY_API_URL..'/me/player/queue',
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
 -- /me/player/seek?position_ms={position} - seek to position in current track
 function Spotify._Seek(positionMs, callback)
   local auth_headers = {}
@@ -1590,133 +1347,6 @@ function Spotify._Seek(positionMs, callback)
 
   web.request('PUT',
     SPOTIFY_API_URL..'/me/player/seek?position_ms='..positionMs,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/player/queue?uri={uri} - add track to queue
-function Spotify._AddToQueue(trackId, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  auth_headers['Content-Type'] = 'application/json' 
-
-  web.request('POST',
-    SPOTIFY_API_URL..'/me/player/queue?uri='.."spotify:track:"..trackId,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/playlists - get current user's playlists
-function Spotify._GetPlaylists(limit, offset, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  web.request('GET',
-    SPOTIFY_API_URL..'/me/playlists?limit='..limit..'&offset='..offset,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /playlists/{id}/tracks - get tracks of a playlist
-function Spotify._GetPlaylistTracks(playlistId, limit, offset, useMarket, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  -- Only ask for the fields the UI actually renders, playlist pages get large
-  local fields = urlEncode('total,limit,offset,items(is_local,track(id,uri,name,duration_ms,is_playable,artists(name),album(name,images)))')
-
-  local url = SPOTIFY_API_URL..'/playlists/'..playlistId..'/tracks?limit='..limit..'&offset='..offset..'&fields='..fields
-  if useMarket then
-    -- Spotify only fills in `is_playable` when a market is given
-    url = url..'&market=from_token'
-  end
-
-  web.request('GET',
-    url,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/tracks - get the user's saved tracks (Liked Songs)
-function Spotify._GetLikedTracks(limit, offset, useMarket, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  local url = SPOTIFY_API_URL..'/me/tracks?limit='..limit..'&offset='..offset
-  if useMarket then
-    -- Spotify only fills in `is_playable` when a market is given
-    url = url..'&market=from_token'
-  end
-
-  web.request('GET',
-    url,
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me - get the current user's profile
-function Spotify._GetCurrentUser(callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  web.request('GET',
-    SPOTIFY_API_URL..'/me',
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/player/play - start playback of a context (playlist/album)
-function Spotify._PlayContext(body, deviceId, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  auth_headers['Content-Type'] = 'application/json'
-
-  local endpoint = SPOTIFY_API_URL..'/me/player/play'
-  if deviceId and deviceId ~= '' then
-    endpoint = endpoint..'?device_id='..deviceId
-  end
-
-  web.request('PUT',
-    endpoint,
-    auth_headers, body, function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/player/devices - list devices available for playback
-function Spotify._GetDevices(callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-
-  web.request('GET',
-    SPOTIFY_API_URL..'/me/player/devices',
-    auth_headers, '', function(err, response)
-      if callback then callback(err, response) end
-    end
-  )
-end
-
--- /me/player/shuffle?state={bool} - toggle shuffle mode
-function Spotify._SetShuffle(enabled, callback)
-  local auth_headers = {}
-  auth_headers['Authorization'] = 'Bearer '..oauthConfig.accessToken
-  auth_headers['Content-Type'] = 'application/json'
-
-  web.request('PUT',
-    SPOTIFY_API_URL..'/me/player/shuffle?state='..(enabled and 'true' or 'false'),
     auth_headers, '', function(err, response)
       if callback then callback(err, response) end
     end
